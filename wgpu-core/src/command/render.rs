@@ -1869,6 +1869,8 @@ pub(super) fn encode_render_pass(
     mut timestamp_writes: Option<ArcPassTimestampWrites>,
     occlusion_query_set: Option<Arc<QuerySet>>,
     multiview_mask: Option<NonZeroU32>,
+    #[cfg(target_os = "ios")] opens_srgb_pair: bool,
+    #[cfg(target_os = "ios")] open_srgb_pair: &mut bool,
 ) -> Result<(), RenderPassError> {
     let pass_scope = PassErrorScope::Pass;
 
@@ -1876,17 +1878,48 @@ pub(super) fn encode_render_pass(
 
     let mut indirect_draw_validation_batcher = crate::indirect_validation::DrawBatcher::new();
 
+    #[cfg(target_os = "ios")]
+    let append = core::mem::take(open_srgb_pair);
+    #[cfg(target_os = "ios")]
+    let batch_srgb = (opens_srgb_pair || append)
+        && !parent_state.texture_memory_actions.has_pending_discards()
+        && depth_stencil_attachment.is_none()
+        && color_attachments
+            .iter()
+            .flatten()
+            .all(|at| at.store_op == StoreOp::Store)
+        && timestamp_writes.is_none()
+        && occlusion_query_set.is_none()
+        && !base.commands.iter().any(|command| {
+            matches!(
+                command,
+                ArcRenderCommand::WriteTimestamp { .. }
+                    | ArcRenderCommand::BeginOcclusionQuery { .. }
+                    | ArcRenderCommand::BeginPipelineStatisticsQuery { .. }
+                    | ArcRenderCommand::DrawIndirect { .. }
+                    | ArcRenderCommand::MultiDrawIndirectCount { .. }
+                    | ArcRenderCommand::ExecuteBundle(_)
+            )
+        });
+    #[cfg(not(target_os = "ios"))]
+    let (batch_srgb, append) = (false, false);
+
     // We automatically keep extending command buffers over time, and because
     // we want to insert a command buffer _before_ what we're about to record,
     // we need to make sure to close the previous one.
-    parent_state
-        .raw_encoder
-        .close_if_open()
-        .map_pass_err(pass_scope)?;
-    let raw_encoder = parent_state
-        .raw_encoder
-        .open_pass(base.label.as_deref())
-        .map_pass_err(pass_scope)?;
+    let raw_encoder = if batch_srgb && append {
+        assert!(parent_state.raw_encoder.is_open);
+        parent_state.raw_encoder.raw.as_mut()
+    } else {
+        parent_state
+            .raw_encoder
+            .close_if_open()
+            .map_pass_err(pass_scope)?;
+        parent_state
+            .raw_encoder
+            .open_pass(base.label.as_deref())
+            .map_pass_err(pass_scope)?
+    };
 
     let (scope, pending_discard_init_fixups, mut pending_query_resets) = {
         let mut pending_query_resets = QueryResetMap::new();
@@ -2274,12 +2307,48 @@ pub(super) fn encode_render_pass(
 
         let pending_discard_init_fixups = state.pass.pending_discard_init_fixups;
 
-        parent_state.raw_encoder.close().map_pass_err(pass_scope)?;
+        #[cfg(target_os = "ios")]
+        let keep_open = batch_srgb && opens_srgb_pair;
+        #[cfg(target_os = "ios")]
+        {
+            *open_srgb_pair = keep_open;
+        }
+        #[cfg(not(target_os = "ios"))]
+        let keep_open = false;
+        if !keep_open {
+            parent_state.raw_encoder.close().map_pass_err(pass_scope)?;
+        }
         (trackers, pending_discard_init_fixups, pending_query_resets)
     };
 
     let encoder = &mut parent_state.raw_encoder;
     let tracker = &mut parent_state.tracker;
+
+    #[cfg(target_os = "ios")]
+    let omit = device.backend() == wgt::Backend::Metal
+        && super::metal_prepass::can_omit(
+            pending_discard_init_fixups.is_empty(),
+            pending_query_resets.is_empty(),
+            indirect_draw_validation_batcher.is_empty(),
+        );
+    #[cfg(target_os = "ios")]
+    assert!(
+        !batch_srgb || omit,
+        "batched sRGB pass required native pre-pass work"
+    );
+    #[cfg(target_os = "ios")]
+    if omit {
+        // Metal does not encode barriers; preserve and drain core's usage tracking.
+        tracker.buffers.set_from_usage_scope(&scope.buffers);
+        tracker.textures.set_from_usage_scope(&scope.textures);
+        drop(tracker.buffers.drain_transitions(parent_state.snatch_guard));
+        drop(
+            tracker
+                .textures
+                .drain_transitions(parent_state.snatch_guard),
+        );
+        return Ok(());
+    }
 
     {
         let transit = encoder

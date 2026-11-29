@@ -19,10 +19,14 @@ mod encoder;
 mod encoder_command;
 pub mod ffi;
 mod memory_init;
+#[cfg(any(target_os = "ios", test))]
+mod metal_prepass;
 mod pass;
 mod query;
 mod ray_tracing;
 mod render;
+#[cfg(target_os = "ios")]
+pub use metal_prepass::{metal_srgb_pass_batching, with_metal_srgb_pass_batching};
 mod render_command;
 mod timestamp_writes;
 mod transfer;
@@ -1030,7 +1034,17 @@ impl CommandEncoder {
             );
         }
 
-        for command in commands {
+        #[cfg(target_os = "ios")]
+        let batch_srgb = device.backend() == wgt::Backend::Metal && metal_srgb_pass_batching();
+        #[cfg(target_os = "ios")]
+        let mut open_srgb_pair = false;
+        #[cfg(target_os = "ios")]
+        let mut commands = commands.into_iter().peekable();
+        #[cfg(not(target_os = "ios"))]
+        let mut commands = commands.into_iter();
+
+        #[cfg_attr(not(target_os = "ios"), allow(clippy::while_let_on_iterator))]
+        while let Some(command) = commands.next() {
             if matches!(
                 command,
                 ArcCommand::RunRenderPass { .. } | ArcCommand::RunComputePass { .. }
@@ -1066,6 +1080,17 @@ impl CommandEncoder {
                             "Begin encoding render pass with '{}' label",
                             pass.label.as_deref().unwrap_or("")
                         );
+                        #[cfg(target_os = "ios")]
+                        let opens_srgb_pair = batch_srgb
+                            && match commands.peek() {
+                                Some(ArcCommand::RunRenderPass { pass: next, .. }) => {
+                                    metal_prepass::is_srgb_pass_pair(
+                                        pass.label.as_deref(),
+                                        next.label.as_deref(),
+                                    )
+                                }
+                                _ => false,
+                            };
                         let res = render::encode_render_pass(
                             &mut state,
                             pass,
@@ -1074,6 +1099,10 @@ impl CommandEncoder {
                             timestamp_writes,
                             occlusion_query_set,
                             multiview_mask,
+                            #[cfg(target_os = "ios")]
+                            opens_srgb_pair,
+                            #[cfg(target_os = "ios")]
+                            &mut open_srgb_pair,
                         );
                         match res.as_ref() {
                             Err(err) => {

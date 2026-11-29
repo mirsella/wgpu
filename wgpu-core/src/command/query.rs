@@ -25,6 +25,11 @@ pub(crate) struct QueryResetMap {
     map: FastHashMap<TrackerIndex, (Vec<bool>, Arc<QuerySet>)>,
 }
 impl QueryResetMap {
+    #[cfg(target_os = "ios")]
+    pub(super) fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
     pub fn new() -> Self {
         Self {
             map: FastHashMap::default(),

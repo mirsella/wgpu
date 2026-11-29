@@ -40,6 +40,11 @@ pub(crate) struct CommandBufferTextureMemoryActions {
 }
 
 impl CommandBufferTextureMemoryActions {
+    #[cfg(target_os = "ios")]
+    pub(super) fn has_pending_discards(&self) -> bool {
+        !self.discards.is_empty()
+    }
+
     pub(crate) fn drain_init_actions(&mut self) -> Drain<'_, TextureInitTrackerAction> {
         self.init_actions.drain(..)
     }
