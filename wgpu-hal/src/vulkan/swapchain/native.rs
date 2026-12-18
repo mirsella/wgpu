@@ -262,11 +262,17 @@ impl Surface for NativeSurface {
             .map(|i| Arc::new(Mutex::new(SwapchainPresentSemaphores::new(i))))
             .collect::<Vec<_>>();
 
+        let image_identities = images
+            .iter()
+            .map(|_| device.shared.texture_identity_factory.next())
+            .collect();
+
         Ok(Box::new(NativeSwapchain {
             raw,
             functor,
             device: Arc::clone(&device.shared),
             images,
+            image_identities,
             fence,
             config: config.clone(),
             acquire_semaphores,
@@ -286,6 +292,8 @@ pub(crate) struct NativeSwapchain {
     functor: khr::swapchain::Device,
     device: Arc<DeviceShared>,
     images: Vec<vk::Image>,
+    /// One identity per image, kept across acquires so its views stay cached.
+    image_identities: Vec<crate::vulkan::ResourceIdentity<vk::Image>>,
     /// Fence used to wait on the acquired image.
     fence: vk::Fence,
     config: crate::SurfaceConfiguration,
@@ -353,6 +361,11 @@ impl Swapchain for NativeSwapchain {
         };
 
         unsafe { device.shared.raw.destroy_fence(self.fence, None) }
+        unsafe {
+            device
+                .shared
+                .destroy_swapchain_views(&self.image_identities)
+        };
 
         // We cannot take this by value, as the function returns `self`.
         for semaphore in self.acquire_semaphores.drain(..) {
@@ -491,21 +504,19 @@ impl Swapchain for NativeSwapchain {
             return Err(crate::SurfaceError::Outdated);
         }
 
-        let identity = self.device.texture_identity_factory.next();
-
         let texture = crate::vulkan::SurfaceTexture {
             index,
             texture: crate::vulkan::Texture {
                 raw: self.images[index as usize],
                 drop_guard: None,
-                memory: crate::vulkan::TextureMemory::External,
+                memory: crate::vulkan::TextureMemory::Swapchain,
                 format: self.config.format,
                 copy_size: crate::CopyExtent {
                     width: self.config.extent.width,
                     height: self.config.extent.height,
                     depth: 1,
                 },
-                identity,
+                identity: self.image_identities[index as usize],
             },
             metadata: Box::new(NativeSurfaceTextureMetadata {
                 acquire_semaphores: acquire_semaphore_arc,

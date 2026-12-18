@@ -122,6 +122,27 @@ impl super::DeviceShared {
         });
     }
 
+    /// Destroys the cached views of `images`, and the framebuffers that use them.
+    ///
+    /// # Safety
+    ///
+    /// No pending command buffer may use these views.
+    pub unsafe fn destroy_swapchain_views(&self, images: &[super::ResourceIdentity<vk::Image>]) {
+        let mut views = Vec::new();
+        self.swapchain_views.lock().retain(|key, view| {
+            let released = images.contains(&key.image);
+            if released {
+                views.push(*view);
+            }
+            !released
+        });
+        let identities: Vec<_> = views.iter().map(|view| view.identity).collect();
+        unsafe { self.destroy_framebuffers_using(&identities) };
+        for view in views {
+            unsafe { self.raw.destroy_image_view(view.raw, None) };
+        }
+    }
+
     pub fn make_render_pass(
         &self,
         key: super::RenderPassKey,
@@ -1168,7 +1189,7 @@ impl crate::Device for super::Device {
             super::TextureMemory::Dedicated(memory) => unsafe {
                 self.shared.raw.free_memory(memory, None);
             },
-            super::TextureMemory::External => {}
+            super::TextureMemory::External | super::TextureMemory::Swapchain => {}
         }
 
         self.counters.textures.sub(1);
@@ -1201,34 +1222,62 @@ impl crate::Device for super::Device {
             vk_info = vk_info.push_next(&mut image_view_info);
         }
 
-        let raw = unsafe { self.shared.raw.create_image_view(&vk_info, None) }
-            .map_err(super::map_host_device_oom_and_ioca_err)?;
-
-        if let Some(label) = desc.label {
-            unsafe { self.shared.set_object_name(raw, label) };
-        }
-
-        let identity = self.shared.texture_view_identity_factory.next();
+        let create = || -> Result<super::IdentifiedTextureView, crate::DeviceError> {
+            let raw = unsafe { self.shared.raw.create_image_view(&vk_info, None) }
+                .map_err(super::map_host_device_oom_and_ioca_err)?;
+            if let Some(label) = desc.label {
+                unsafe { self.shared.set_object_name(raw, label) };
+            }
+            let identity = self.shared.texture_view_identity_factory.next();
+            Ok(super::IdentifiedTextureView { raw, identity })
+        };
+        let swapchain = matches!(texture.memory, super::TextureMemory::Swapchain);
+        let view = if swapchain {
+            let key = super::SwapchainViewKey {
+                image: texture.identity,
+                format: raw_format,
+                view_type: vk_info.view_type,
+                aspect_mask: subresource_range.aspect_mask,
+                mip_levels: (
+                    subresource_range.base_mip_level,
+                    subresource_range.level_count,
+                ),
+                array_layers: (
+                    subresource_range.base_array_layer,
+                    subresource_range.layer_count,
+                ),
+                usage: conv::map_texture_usage(desc.usage),
+            };
+            match self.shared.swapchain_views.lock().entry(key) {
+                Entry::Occupied(e) => *e.get(),
+                Entry::Vacant(e) => *e.insert(create()?),
+            }
+        } else {
+            create()?
+        };
 
         self.counters.texture_views.add(1);
 
         Ok(super::TextureView {
             raw_texture: texture.raw,
-            raw,
+            raw: view.raw,
             _layers: layers,
             format: desc.format,
             raw_format,
             base_mip_level: desc.range.base_mip_level,
             dimension: desc.dimension,
             texture_identity: texture.identity,
-            view_identity: identity,
+            view_identity: view.identity,
+            swapchain,
         })
     }
     unsafe fn destroy_texture_view(&self, view: super::TextureView) {
-        unsafe {
-            self.shared
-                .destroy_framebuffers_using(core::slice::from_ref(&view.view_identity));
-            self.shared.raw.destroy_image_view(view.raw, None);
+        if !view.swapchain {
+            unsafe {
+                self.shared
+                    .destroy_framebuffers_using(core::slice::from_ref(&view.view_identity));
+                self.shared.raw.destroy_image_view(view.raw, None);
+            }
         }
 
         self.counters.texture_views.sub(1);

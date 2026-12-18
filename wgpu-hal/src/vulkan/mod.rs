@@ -483,6 +483,9 @@ struct DeviceShared {
     features: wgt::Features,
     render_passes: Mutex<FastHashMap<RenderPassKey, vk::RenderPass>>,
     framebuffers: Mutex<FastHashMap<FramebufferKey, vk::Framebuffer>>,
+    /// Views of swapchain images, so a frame's surface view, and the framebuffers that use
+    /// it, are the ones made the last time that image was acquired.
+    swapchain_views: Mutex<FastHashMap<SwapchainViewKey, IdentifiedTextureView>>,
     sampler_cache: Mutex<sampler::SamplerCache>,
     memory_allocations_counter: InternalCounter,
 
@@ -505,6 +508,9 @@ impl Drop for DeviceShared {
     fn drop(&mut self) {
         for &raw in self.framebuffers.lock().values() {
             unsafe { self.raw.destroy_framebuffer(raw, None) };
+        }
+        for view in self.swapchain_views.lock().values() {
+            unsafe { self.raw.destroy_image_view(view.raw, None) };
         }
         for &raw in self.render_passes.lock().values() {
             unsafe { self.raw.destroy_render_pass(raw, None) };
@@ -721,6 +727,9 @@ pub enum TextureMemory {
 
     // memory not owned by wgpu
     External,
+
+    // a swapchain image; views of it are cached until the swapchain releases its resources
+    Swapchain,
 }
 
 #[derive(Debug)]
@@ -766,6 +775,8 @@ pub struct TextureView {
     dimension: wgt::TextureViewDimension,
     texture_identity: ResourceIdentity<vk::Image>,
     view_identity: ResourceIdentity<vk::ImageView>,
+    /// Cached in [`DeviceShared::swapchain_views`]; destroying this view leaves it there.
+    swapchain: bool,
 }
 
 impl crate::DynTextureView for TextureView {}
@@ -938,6 +949,17 @@ impl FramebufferKey {
 struct IdentifiedTextureView {
     raw: vk::ImageView,
     identity: ResourceIdentity<vk::ImageView>,
+}
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct SwapchainViewKey {
+    image: ResourceIdentity<vk::Image>,
+    format: vk::Format,
+    view_type: vk::ImageViewType,
+    aspect_mask: vk::ImageAspectFlags,
+    mip_levels: (u32, u32),
+    array_layers: (u32, u32),
+    usage: vk::ImageUsageFlags,
 }
 
 #[derive(Clone, Eq, Hash, PartialEq)]
