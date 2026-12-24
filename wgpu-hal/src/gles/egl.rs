@@ -6,8 +6,11 @@ use glow::HasContext;
 use hashbrown::HashMap;
 use parking_lot::{MappedMutexGuard, Mutex, MutexGuard, RwLock};
 
-/// The amount of time to wait while trying to obtain a lock to the adapter context
-const CONTEXT_LOCK_TIMEOUT_SECS: u64 = 6;
+/// The amount of time to wait while trying to obtain a lock to the adapter context.
+///
+/// Creating a pipeline holds the lock while the driver compiles its shaders, and several threads
+/// may be waiting for their turn, so on a slow phone a wait of some seconds is no deadlock.
+const CONTEXT_LOCK_TIMEOUT_SECS: u64 = 60;
 
 const EGL_CONTEXT_FLAGS_KHR: i32 = 0x30FC;
 const EGL_CONTEXT_OPENGL_DEBUG_BIT_KHR: i32 = 0x0001;
