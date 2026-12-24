@@ -127,9 +127,10 @@ fn choose_config(
         for &(_, tier_attr) in tiers[..=tier_max].iter() {
             attributes.extend_from_slice(tier_attr);
         }
-        // make sure the Alpha is enough to support sRGB
+        // make sure the Alpha is enough to support sRGB. EGL lists small configs first, so
+        // without this Android would give a window of 16 bits per pixel.
         match srgb_kind {
-            SrgbFrameBufferKind::None => {}
+            SrgbFrameBufferKind::None if !cfg!(target_os = "android") => {}
             _ => {
                 attributes.push(khronos_egl::ALPHA_SIZE);
                 attributes.push(8);
@@ -196,6 +197,8 @@ impl EglContext {
 pub struct AdapterContext {
     glow: Mutex<ManuallyDrop<glow::Context>>,
     egl: Option<EglContext>,
+    /// For windows without sRGB. Belongs to the context, so it outlives a [`Surface`].
+    srgb_present_program: Mutex<Option<glow::Program>>,
 }
 
 unsafe impl Sync for AdapterContext {}
@@ -1023,6 +1026,7 @@ impl crate::Instance for Instance {
                     glow: Mutex::new(gl),
                     // ERROR: Copying owned reference handles here, be careful to not drop them!
                     egl: Some(inner.egl.clone()),
+                    srgb_present_program: Mutex::new(None),
                 },
                 self.options.clone(),
             )
@@ -1052,6 +1056,7 @@ impl super::Adapter {
                 AdapterContext {
                     glow: Mutex::new(ManuallyDrop::new(context)),
                     egl: None,
+                    srgb_present_program: Mutex::new(None),
                 },
                 options,
             )
@@ -1075,7 +1080,8 @@ pub struct Swapchain {
     surface: khronos_egl::Surface,
     wl_window: Option<*mut wayland_sys::egl::wl_egl_window>,
     framebuffer: glow::Framebuffer,
-    renderbuffer: glow::Renderbuffer,
+    /// A texture if `present` has to convert it to sRGB, otherwise a renderbuffer.
+    image: super::TextureInner,
     /// Extent because the window lies
     extent: wgt::Extent3d,
     format: wgt::TextureFormat,
@@ -1126,6 +1132,41 @@ impl Surface {
         unsafe { gl.disable(glow::SCISSOR_TEST) };
         unsafe { gl.color_mask(true, true, true, true) };
 
+        if let super::TextureInner::Texture { raw, .. } = sc.image {
+            unsafe { gl.disable(glow::POLYGON_OFFSET_FILL) };
+            unsafe { gl.disable(glow::SAMPLE_ALPHA_TO_COVERAGE) };
+            // From ES 3.1 on, passes leave theirs enabled, and the buffers may be gone by now.
+            for location in 0..super::MAX_VERTEX_ATTRIBUTES as u32 {
+                unsafe { gl.disable_vertex_attrib_array(location) };
+            }
+            let program = *context.srgb_present_program.lock();
+            unsafe { super::srgb_present::draw(&gl, program, Some(raw), sc.extent) };
+        } else {
+            unsafe { self.blit(&gl, sc) };
+        }
+
+        unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None) };
+
+        self.egl
+            .instance
+            .swap_buffers(self.egl.display, sc.surface)
+            .map_err(|e| {
+                log::error!("swap_buffers failed: {e}");
+                crate::SurfaceError::Lost
+                // TODO: should we unset the current context here?
+            })?;
+        self.egl
+            .instance
+            .make_current(self.egl.display, None, None, None)
+            .map_err(|e| {
+                log::error!("make_current(null) failed: {e}");
+                crate::SurfaceError::Lost
+            })?;
+
+        Ok(())
+    }
+
+    unsafe fn blit(&self, gl: &glow::Context, sc: &Swapchain) {
         unsafe { gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None) };
         unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(sc.framebuffer)) };
 
@@ -1156,26 +1197,6 @@ impl Surface {
         if !matches!(self.srgb_kind, SrgbFrameBufferKind::None) {
             unsafe { gl.enable(glow::FRAMEBUFFER_SRGB) };
         }
-
-        unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None) };
-
-        self.egl
-            .instance
-            .swap_buffers(self.egl.display, sc.surface)
-            .map_err(|e| {
-                log::error!("swap_buffers failed: {e}");
-                crate::SurfaceError::Lost
-                // TODO: should we unset the current context here?
-            })?;
-        self.egl
-            .instance
-            .make_current(self.egl.display, None, None, None)
-            .map_err(|e| {
-                log::error!("make_current(null) failed: {e}");
-                crate::SurfaceError::Lost
-            })?;
-
-        Ok(())
     }
 
     unsafe fn unconfigure_impl(
@@ -1188,7 +1209,13 @@ impl Surface {
         let gl = &device.shared.context.lock();
         match self.swapchain.write().take() {
             Some(sc) => {
-                unsafe { gl.delete_renderbuffer(sc.renderbuffer) };
+                match sc.image {
+                    super::TextureInner::Texture { raw, .. } => unsafe { gl.delete_texture(raw) },
+                    super::TextureInner::Renderbuffer { raw } => unsafe {
+                        gl.delete_renderbuffer(raw)
+                    },
+                    _ => unreachable!(),
+                }
                 unsafe { gl.delete_framebuffer(sc.framebuffer) };
                 Some((sc.surface, sc.wl_window))
             }
@@ -1367,32 +1394,63 @@ impl crate::Surface for Surface {
 
         let format_desc = device.shared.describe_texture_format(config.format);
         let gl = &device.shared.context.lock();
-        let renderbuffer = unsafe { gl.create_renderbuffer() }.map_err(|error| {
-            log::error!("Internal swapchain renderbuffer creation failed: {error}");
-            crate::DeviceError::OutOfMemory
-        })?;
-        unsafe { gl.bind_renderbuffer(glow::RENDERBUFFER, Some(renderbuffer)) };
-        unsafe {
-            gl.renderbuffer_storage(
-                glow::RENDERBUFFER,
-                format_desc.internal,
-                config.extent.width as _,
-                config.extent.height as _,
-            )
+        let converts_srgb = matches!(self.srgb_kind, SrgbFrameBufferKind::None)
+            && device.shared.es
+            && config.format.is_srgb();
+        let image = if converts_srgb {
+            let mut program = device.shared.context.srgb_present_program.lock();
+            if program.is_none() {
+                let new = unsafe { super::srgb_present::create_program(gl) };
+                if !unsafe { gl.get_program_link_status(new) } {
+                    let log = unsafe { gl.get_program_info_log(new) };
+                    log::error!("sRGB present program failed to link: {log}");
+                }
+                *program = Some(new);
+            }
+            let raw = unsafe { gl.create_texture() }.map_err(|error| {
+                log::error!("Internal swapchain texture creation failed: {error}");
+                crate::DeviceError::OutOfMemory
+            })?;
+            let target = glow::TEXTURE_2D;
+            let (width, height) = (config.extent.width as i32, config.extent.height as i32);
+            unsafe { gl.bind_texture(target, Some(raw)) };
+            for filter in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
+                unsafe { gl.tex_parameter_i32(target, filter, glow::NEAREST as i32) };
+            }
+            unsafe { gl.tex_storage_2d(target, 1, format_desc.internal, width, height) };
+            unsafe { gl.bind_texture(target, None) };
+            super::TextureInner::Texture { raw, target }
+        } else {
+            let raw = unsafe { gl.create_renderbuffer() }.map_err(|error| {
+                log::error!("Internal swapchain renderbuffer creation failed: {error}");
+                crate::DeviceError::OutOfMemory
+            })?;
+            unsafe { gl.bind_renderbuffer(glow::RENDERBUFFER, Some(raw)) };
+            unsafe {
+                gl.renderbuffer_storage(
+                    glow::RENDERBUFFER,
+                    format_desc.internal,
+                    config.extent.width as _,
+                    config.extent.height as _,
+                )
+            };
+            super::TextureInner::Renderbuffer { raw }
         };
         let framebuffer = unsafe { gl.create_framebuffer() }.map_err(|error| {
             log::error!("Internal swapchain framebuffer creation failed: {error}");
             crate::DeviceError::OutOfMemory
         })?;
         unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(framebuffer)) };
-        unsafe {
-            gl.framebuffer_renderbuffer(
-                glow::READ_FRAMEBUFFER,
-                glow::COLOR_ATTACHMENT0,
-                glow::RENDERBUFFER,
-                Some(renderbuffer),
-            )
-        };
+        if let super::TextureInner::Renderbuffer { raw } = image {
+            unsafe {
+                gl.framebuffer_renderbuffer(
+                    glow::READ_FRAMEBUFFER,
+                    glow::COLOR_ATTACHMENT0,
+                    glow::RENDERBUFFER,
+                    Some(raw),
+                )
+            };
+        }
         unsafe { gl.bind_renderbuffer(glow::RENDERBUFFER, None) };
         unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None) };
 
@@ -1400,7 +1458,7 @@ impl crate::Surface for Surface {
         *swapchain = Some(Swapchain {
             surface,
             wl_window,
-            renderbuffer,
+            image,
             framebuffer,
             extent: config.extent,
             format: config.format,
@@ -1437,9 +1495,7 @@ impl crate::Surface for Surface {
             "Surface has no swap-chain configured",
         ))?;
         let texture = super::Texture {
-            inner: super::TextureInner::Renderbuffer {
-                raw: sc.renderbuffer,
-            },
+            inner: sc.image.clone(),
             drop_guard: None,
             array_layer_count: 1,
             mip_level_count: 1,

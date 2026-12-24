@@ -95,6 +95,8 @@ mod conv;
 mod device;
 mod fence;
 mod queue;
+#[cfg(not(windows))]
+mod srgb_present;
 
 pub use fence::Fence;
 

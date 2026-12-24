@@ -235,27 +235,14 @@ impl Surface {
         ))?;
 
         if swapchain.format.is_srgb() {
-            // Important to set the viewport since we don't know in what state the user left it.
             unsafe {
-                gl.viewport(
-                    0,
-                    0,
-                    swapchain.extent.width as _,
-                    swapchain.extent.height as _,
+                super::srgb_present::draw(
+                    gl,
+                    *self.srgb_present_program.lock(),
+                    *self.texture.lock(),
+                    swapchain.extent,
                 )
             };
-            unsafe { gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None) };
-            unsafe { gl.bind_sampler(0, None) };
-            unsafe { gl.active_texture(glow::TEXTURE0) };
-            unsafe { gl.bind_texture(glow::TEXTURE_2D, *self.texture.lock()) };
-            unsafe { gl.use_program(*self.srgb_present_program.lock()) };
-            unsafe { gl.disable(glow::DEPTH_TEST) };
-            unsafe { gl.disable(glow::STENCIL_TEST) };
-            unsafe { gl.disable(glow::SCISSOR_TEST) };
-            unsafe { gl.disable(glow::BLEND) };
-            unsafe { gl.disable(glow::CULL_FACE) };
-            unsafe { gl.draw_buffers(&[glow::BACK]) };
-            unsafe { gl.draw_arrays(glow::TRIANGLES, 0, 3) };
         } else {
             unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(swapchain.framebuffer)) };
             unsafe { gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None) };
@@ -279,26 +266,6 @@ impl Surface {
         }
 
         Ok(())
-    }
-
-    unsafe fn create_srgb_present_program(gl: &glow::Context) -> glow::Program {
-        let program = unsafe { gl.create_program() }.expect("Could not create shader program");
-        let vertex =
-            unsafe { gl.create_shader(glow::VERTEX_SHADER) }.expect("Could not create shader");
-        unsafe { gl.shader_source(vertex, include_str!("./shaders/srgb_present.vert")) };
-        unsafe { gl.compile_shader(vertex) };
-        let fragment =
-            unsafe { gl.create_shader(glow::FRAGMENT_SHADER) }.expect("Could not create shader");
-        unsafe { gl.shader_source(fragment, include_str!("./shaders/srgb_present.frag")) };
-        unsafe { gl.compile_shader(fragment) };
-        unsafe { gl.attach_shader(program, vertex) };
-        unsafe { gl.attach_shader(program, fragment) };
-        unsafe { gl.link_program(program) };
-        unsafe { gl.delete_shader(vertex) };
-        unsafe { gl.delete_shader(fragment) };
-        unsafe { gl.bind_texture(glow::TEXTURE_2D, None) };
-
-        program
     }
 
     pub fn supports_srgb(&self) -> bool {
@@ -338,7 +305,7 @@ impl crate::Surface for Surface {
         {
             let mut srgb_present_program = self.srgb_present_program.lock();
             if srgb_present_program.is_none() && config.format.is_srgb() {
-                *srgb_present_program = Some(unsafe { Self::create_srgb_present_program(gl) });
+                *srgb_present_program = Some(unsafe { super::srgb_present::create_program(gl) });
             }
         }
         {

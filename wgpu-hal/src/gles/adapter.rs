@@ -1250,7 +1250,8 @@ impl crate::Adapter for super::Adapter {
                 #[cfg(native)]
                 wgt::TextureFormat::Bgra8Unorm,
             ];
-            if surface.supports_srgb() {
+            // Without an sRGB window, OpenGL ES converts while presenting.
+            if surface.supports_srgb() || self.shared.es {
                 formats.extend([
                     wgt::TextureFormat::Rgba8UnormSrgb,
                     #[cfg(native)]
