@@ -1896,7 +1896,10 @@ impl crate::Device for super::Device {
 
         let start = time::Instant::now();
         loop {
-            if let MTLCommandBufferStatus::Completed = cmd_buf.status() {
+            // One that failed is over as well.
+            if let MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error =
+                cmd_buf.status()
+            {
                 return Ok(true);
             }
             if let Some(timeout) = timeout {

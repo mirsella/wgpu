@@ -44,13 +44,13 @@ use objc2::{
 use objc2_foundation::ns_string;
 use objc2_metal::{
     MTLAccelerationStructure, MTLAccelerationStructureCommandEncoder, MTLArgumentBuffersTier,
-    MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandQueue,
-    MTLComputeCommandEncoder, MTLComputePipelineState, MTLCounterSampleBuffer, MTLCullMode,
-    MTLDepthClipMode, MTLDepthStencilState, MTLDevice, MTLDrawable, MTLIndexType,
-    MTLLanguageVersion, MTLLibrary, MTLPrimitiveType, MTLReadWriteTextureTier,
-    MTLRenderCommandEncoder, MTLRenderPipelineState, MTLRenderStages, MTLResource,
-    MTLResourceUsage, MTLSamplerState, MTLSharedEvent, MTLSize, MTLTexture, MTLTextureType,
-    MTLTriangleFillMode, MTLWinding,
+    MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferError,
+    MTLCommandBufferStatus, MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePipelineState,
+    MTLCounterSampleBuffer, MTLCullMode, MTLDepthClipMode, MTLDepthStencilState, MTLDevice,
+    MTLDrawable, MTLIndexType, MTLLanguageVersion, MTLLibrary, MTLPrimitiveType,
+    MTLReadWriteTextureTier, MTLRenderCommandEncoder, MTLRenderPipelineState, MTLRenderStages,
+    MTLResource, MTLResourceUsage, MTLSamplerState, MTLSharedEvent, MTLSize, MTLTexture,
+    MTLTextureType, MTLTriangleFillMode, MTLWinding,
 };
 use objc2_quartz_core::CAMetalLayer;
 use parking_lot::{Mutex, RwLock};
@@ -473,6 +473,7 @@ impl Queue {
             shared: Arc::new(QueueShared {
                 raw,
                 command_buffer_created_not_submitted: atomic::AtomicUsize::new(0),
+                access_revoked: atomic::AtomicBool::new(false),
             }),
             timestamp_period,
         }
@@ -494,6 +495,30 @@ pub struct QueueShared {
     // to create command buffers for internal purposes. In those cases we always
     // commit the buffer immediately, so we don't adjust the counter for them.)
     command_buffer_created_not_submitted: atomic::AtomicUsize,
+    /// Metal ignores all further work of this process, for good.
+    access_revoked: atomic::AtomicBool,
+}
+
+impl QueueShared {
+    /// Reports a command buffer the GPU did not finish. Metal itself only drops its work, so a
+    /// fault would look like a picture that stands still.
+    fn check_completed(&self, cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>) {
+        if cmd_buf.status() != MTLCommandBufferStatus::Error {
+            return;
+        }
+        let label = cmd_buf.label();
+        let error = cmd_buf.error();
+        match error.as_ref().map(|e| MTLCommandBufferError(e.code() as _)) {
+            // iOS refuses work from an app in the background and takes it again on return.
+            Some(MTLCommandBufferError::NotPermitted) => {
+                log::debug!("metal: command buffer {label:?} refused: {error:?}");
+            }
+            // Follows repeated faults and then comes back for every command buffer: say it once.
+            Some(MTLCommandBufferError::AccessRevoked)
+                if self.access_revoked.swap(true, atomic::Ordering::AcqRel) => {}
+            _ => log::error!("metal: command buffer {label:?} failed: {error:?}"),
+        }
+    }
 }
 
 pub struct Device {
@@ -546,6 +571,9 @@ impl crate::Queue for Queue {
         _surface_textures: &[&SurfaceTexture],
         (signal_fence, signal_value): (&mut Fence, crate::FenceValue),
     ) -> Result<(), crate::DeviceError> {
+        if self.shared.access_revoked.load(atomic::Ordering::Acquire) {
+            return Err(crate::DeviceError::Lost);
+        }
         autoreleasepool(|_| {
             let extra_command_buffer = {
                 let completed_value = Arc::clone(&signal_fence.completed_value);
@@ -582,7 +610,15 @@ impl crate::Queue for Queue {
                 }
             };
 
+            let shared = Arc::clone(&self.shared);
+            let check_completed = block2::RcBlock::new(
+                move |cmd_buf: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                    shared.check_completed(unsafe { cmd_buf.as_ref() });
+                },
+            );
             for cmd_buffer in command_buffers {
+                let handler = block2::RcBlock::as_ptr(&check_completed);
+                unsafe { cmd_buffer.raw.addCompletedHandler(handler) };
                 cmd_buffer.raw.commit();
                 // One command buffer per `end_encoding` call moves from the
                 // "created but not yet submitted" bucket into the submitted
