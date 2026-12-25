@@ -578,7 +578,7 @@ impl crate::Queue for Queue {
             let extra_command_buffer = {
                 let completed_value = Arc::clone(&signal_fence.completed_value);
                 let block = block2::RcBlock::new(move |_cmd_buf| {
-                    completed_value.store(signal_value, atomic::Ordering::Release);
+                    completed_value.fetch_max(signal_value, atomic::Ordering::Release);
                 });
 
                 let raw = match command_buffers.last() {
@@ -1081,7 +1081,7 @@ impl Fence {
         let mut max_value = self.completed_value.load(atomic::Ordering::Acquire);
         for &(value, ref cmd_buf) in self.pending_command_buffers.iter() {
             if cmd_buf.status() == MTLCommandBufferStatus::Completed {
-                max_value = value;
+                max_value = max_value.max(value);
             }
         }
         max_value
