@@ -1482,12 +1482,20 @@ fn map_host_oom_and_ioca_err(err: vk::Result) -> crate::DeviceError {
 /// - VK_ERROR_OUT_OF_DEVICE_MEMORY
 /// - VK_PIPELINE_COMPILE_REQUIRED_EXT
 /// - VK_ERROR_INVALID_SHADER_NV
-fn map_pipeline_err(err: vk::Result) -> crate::DeviceError {
-    // We don't use VK_EXT_pipeline_creation_cache_control
-    // VK_PIPELINE_COMPILE_REQUIRED_EXT
-    // We don't use VK_NV_glsl_shader
-    // VK_ERROR_INVALID_SHADER_NV
-    map_host_device_oom_err(err)
+///
+/// Drivers answer with other codes, too, such as VK_ERROR_UNKNOWN, when they cannot build a
+/// pipeline. The device still works then, so only the pipeline fails.
+fn map_pipeline_err(err: vk::Result, stages: wgt::ShaderStages) -> crate::PipelineError {
+    match err {
+        vk::Result::ERROR_OUT_OF_HOST_MEMORY
+        | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+        | vk::Result::ERROR_DEVICE_LOST => map_host_device_oom_and_lost_err(err).into(),
+        // We don't use VK_EXT_pipeline_creation_cache_control
+        // VK_PIPELINE_COMPILE_REQUIRED_EXT
+        // We don't use VK_NV_glsl_shader
+        // VK_ERROR_INVALID_SHADER_NV
+        err => crate::PipelineError::Linkage(stages, alloc::format!("Vulkan: {err:?}")),
+    }
 }
 
 /// Returns [`crate::DeviceError::Unexpected`] or panics if the `internal_error_panic`

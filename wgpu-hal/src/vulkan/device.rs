@@ -2140,7 +2140,10 @@ impl crate::Device for super::Device {
                 self.shared
                     .raw
                     .create_graphics_pipelines(pipeline_cache, &vk_infos, None)
-                    .map_err(|(_, e)| super::map_pipeline_err(e))
+                    .map_err(|(_, e)| {
+                        let stages = wgt::ShaderStages::VERTEX | wgt::ShaderStages::FRAGMENT;
+                        super::map_pipeline_err(e, stages)
+                    })
             }?
         };
 
@@ -2223,7 +2226,7 @@ impl crate::Device for super::Device {
                 self.shared
                     .raw
                     .create_compute_pipelines(pipeline_cache, &vk_infos, None)
-                    .map_err(|(_, e)| super::map_pipeline_err(e))
+                    .map_err(|(_, e)| super::map_pipeline_err(e, wgt::ShaderStages::COMPUTE))
             }?
         };
 
