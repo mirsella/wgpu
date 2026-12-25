@@ -1896,10 +1896,11 @@ impl crate::Device for super::Device {
 
         let start = time::Instant::now();
         loop {
-            // One that failed is over as well.
-            if let MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error =
-                cmd_buf.status()
-            {
+            if let MTLCommandBufferStatus::Completed = cmd_buf.status() {
+                return Ok(true);
+            }
+            // One that failed never gets that status, but its completed handler runs as well.
+            if wait_value <= fence.completed_value.load(atomic::Ordering::Acquire) {
                 return Ok(true);
             }
             if let Some(timeout) = timeout {

@@ -586,13 +586,15 @@ impl crate::Queue for Queue {
                     None => {
                         // We do not bother adjusting `command_buffer_created_not_submitted`
                         // because we immediately commit this buffer.
-                        self.shared
+                        let raw = self
+                            .shared
                             .raw
                             .commandBufferWithUnretainedReferences()
-                            .unwrap()
+                            .unwrap();
+                        raw.setLabel(Some(ns_string!("(wgpu internal) Signal")));
+                        raw
                     }
                 };
-                raw.setLabel(Some(ns_string!("(wgpu internal) Signal")));
                 unsafe { raw.addCompletedHandler(block2::RcBlock::as_ptr(&block)) };
 
                 signal_fence.maintain();
