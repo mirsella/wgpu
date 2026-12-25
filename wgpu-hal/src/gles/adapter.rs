@@ -1313,7 +1313,7 @@ impl super::AdapterShared {
         {
             unsafe { gl.get_buffer_sub_data(target, offset, dst_data) };
         } else {
-            log::error!("Fake map");
+            log::debug!("Fake map");
             let length = dst_data.len();
             let buffer_mapping =
                 unsafe { gl.map_buffer_range(target, offset, length as _, glow::MAP_READ_BIT) };
