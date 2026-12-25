@@ -16,6 +16,7 @@ fn main() {
             all(target_os = "emscripten", feature = "gles"), // Emscripten GLES
             all(target_vendor = "apple", feature = "angle") // ANGLE on Apple
         ) },
+        gles2: { all(any(target_os = "linux", target_os = "android"), feature = "gles2") },
         vulkan: { any(
             all(windows_linux_android, feature = "vulkan"), // Regular Vulkan
             all(target_vendor = "apple", feature = "vulkan-portability") // Vulkan Portability on Apple

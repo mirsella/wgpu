@@ -256,6 +256,10 @@ pub mod gles;
 /// Metal API internals.
 #[cfg(metal)]
 pub mod metal;
+/// The shader writer of the OpenGL ES 2.0 backend by itself, for tools on any system.
+#[cfg(feature = "gles2-writer")]
+#[path = "gles/es2/glsl/mod.rs"]
+pub mod gles2_writer;
 /// A dummy API implementation.
 // TODO(https://github.com/gfx-rs/wgpu/issues/7120): this should have a cfg
 pub mod noop;
@@ -269,6 +273,8 @@ pub mod api {
     pub use super::dx12::Api as Dx12;
     #[cfg(gles)]
     pub use super::gles::Api as Gles;
+    #[cfg(gles2)]
+    pub use super::gles::es2::Api as Gles2;
     #[cfg(metal)]
     pub use super::metal::Api as Metal;
     pub use super::noop::Api as Noop;

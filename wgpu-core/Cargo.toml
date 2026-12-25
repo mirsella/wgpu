@@ -139,6 +139,8 @@ gles = [
     "wgpu-core-deps-windows-linux-android/gles",
     "wgpu-core-deps-emscripten/gles",
 ]
+## OpenGL ES 2.0 for the OpenGL backend, only available on Linux and Android
+gles2 = ["gles", "wgpu-core-deps-windows-linux-android/gles2"]
 
 ## WebGL backend, only available on Emscripten
 webgl = ["wgpu-core-deps-wasm/webgl", "wgpu-types/web"]

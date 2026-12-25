@@ -60,6 +60,9 @@ vulkan = ["wgpu-core?/vulkan"]
 ## Enables the OpenGL/GLES backend on Windows, Linux, Android, and Emscripten.
 gles = ["wgpu-core?/gles"]
 
+## Lets `gles` use devices that only have OpenGL ES 2.0, on Linux and Android.
+gles2 = ["gles", "wgpu-core?/gles2"]
+
 ## Enables the WebGPU backend on WebAssembly.
 webgpu = [
     "web",

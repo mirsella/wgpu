@@ -18,6 +18,7 @@ rust-version = "1.76"
 
 [features]
 gles = ["wgpu-hal/gles"]
+gles2 = ["wgpu-hal/gles2"]
 vulkan = ["wgpu-hal/vulkan"]
 dx12 = ["wgpu-hal/dx12"]
 renderdoc = ["wgpu-hal/renderdoc"]

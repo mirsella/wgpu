@@ -9,6 +9,7 @@ fn main() {
         Emscripten: { all(target_os = "emscripten", gles) },
         dx12: { all(target_os = "windows", feature = "dx12") },
         gles: { all(feature = "gles") },
+        gles2: { all(any(target_os = "linux", target_os = "android"), feature = "gles2") },
         // Within the GL ES backend, use `std` and be Send + Sync only if we are using a target
         // that, among the ones where the GL ES backend is supported, has `std`.
         gles_with_std: { all(

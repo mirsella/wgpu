@@ -84,6 +84,8 @@ we don't bother with that combination.
 mod egl;
 #[cfg(Emscripten)]
 mod emscripten;
+#[cfg(gles2)]
+pub mod es2;
 #[cfg(webgl)]
 mod web;
 #[cfg(windows)]

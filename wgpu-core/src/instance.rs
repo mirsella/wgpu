@@ -121,8 +121,13 @@ impl Instance {
         this.try_add_hal(hal::api::Metal, &instance_desc, telemetry);
         #[cfg(dx12)]
         this.try_add_hal(hal::api::Dx12, &instance_desc, telemetry);
+        // This refuses devices with OpenGL ES 3.0. There can only be one instance for each backend.
+        #[cfg(gles2)]
+        this.try_add_hal(hal::api::Gles2, &instance_desc, telemetry);
         #[cfg(gles)]
-        this.try_add_hal(hal::api::Gles, &instance_desc, telemetry);
+        if this.raw(Backend::Gl).is_none() {
+            this.try_add_hal(hal::api::Gles, &instance_desc, telemetry);
+        }
         #[cfg(feature = "noop")]
         this.try_add_hal(hal::api::Noop, &instance_desc, telemetry);
 
