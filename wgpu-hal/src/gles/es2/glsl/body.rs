@@ -224,11 +224,24 @@ impl<'a, 'w> Body<'a, 'w> {
             self.names.insert(handle, name);
             return Ok(());
         }
-        if uses >= expression.bake_ref_count() {
+        if uses >= expression.bake_ref_count() && !self.is_plain_uniform(handle)? {
             let value = self.expression(handle)?;
             self.assign(handle, &value)?;
         }
         Ok(())
+    }
+
+    /// Whether this reads numbers at a fixed place in a uniform block. They stay the same, and a
+    /// variable takes up a register, which the Mali-400's compiler is slow to share out.
+    fn is_plain_uniform(&mut self, handle: Handle<Expression>) -> Result<bool> {
+        let Expression::Load { pointer } = self.function.expressions[handle] else {
+            return Ok(false);
+        };
+        let ty = self.ty(handle);
+        let is_float = ty.scalar_kind() == Some(ScalarKind::Float);
+        let is_vector = is_float && !matches!(ty, TypeInner::Matrix { .. });
+        let place = self.uniform_place(pointer)?;
+        Ok(is_vector && place.is_some_and(|place| place.index.is_empty()))
     }
 
     fn repeat(&mut self, body: &'a Block, continuing: &'a Block) -> Result {

@@ -76,10 +76,17 @@ fn uniforms_hold_only_what_is_read() {
         struct Block { unused: array<vec4<f32>, 2>, items: array<Item, 3>, color: vec4<f32> }
         @group(0) @binding(0) var<uniform> block: Block;
         @fragment fn main(@location(0) @interpolate(flat) i: u32) -> @location(0) vec4<f32> {
-            return vec4(block.items[i].size, f32(block.items[1].flags), 1.0);
+            let color = block.color; let flags = block.items[1].flags; let size = block.items[i].size;
+            return color * color + vec4(size * size, f32(flags * flags), 1.0);
         }";
     let shader = write(module).unwrap();
     assert_eq!(shader.uniforms.len(), 1);
-    assert_eq!(shader.uniforms[0].vectors, 2..5);
+    assert_eq!(shader.uniforms[0].vectors, 2..6);
     assert_eq!(shader.uniforms[0].integers, [0, 4, 8]);
+    // Only integers and what an index finds get a variable.
+    let has_variable = |ty| shader.source.contains(&format!("{ty} e"));
+    assert_eq!(
+        ["vec4", "vec2", "int"].map(has_variable),
+        [false, true, true]
+    );
 }
