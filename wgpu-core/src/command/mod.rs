@@ -74,7 +74,7 @@ pub use self::{
 pub(crate) use self::{
     clear::clear_texture,
     encoder::EncodingState,
-    memory_init::CommandBufferTextureMemoryActions,
+    memory_init::{CommandBufferTextureMemoryActions, TRANSIT_LABEL},
     render::{get_dst_stride_of_indirect_args, get_src_stride_of_indirect_args, VertexLimits},
     transfer::{
         extract_texture_selector, validate_linear_texture_data, validate_texture_buffer_copy,
@@ -653,41 +653,34 @@ impl InnerCommandEncoder {
     /// in just before the pass's. This is the function that jams in the
     /// transitions' command buffer.
     ///
-    /// # Panics
-    ///
-    /// - If the encoder is not open.
+    /// Does nothing if [`open_internal`] was not called: the pass needs no
+    /// transitions.
     ///
     /// [l]: InnerCommandEncoder::list
+    /// [`open_internal`]: Self::open_internal
     /// [`transition_buffers`]: hal::CommandEncoder::transition_buffers
     /// [`transition_textures`]: hal::CommandEncoder::transition_textures
     fn close_and_swap(&mut self) -> Result<(), DeviceError> {
-        assert!(self.is_open);
-        self.is_open = false;
-
-        let new =
-            unsafe { self.raw.end_encoding() }.map_err(|e| self.device.handle_hal_error(e))?;
-        self.list.insert(self.list.len() - 1, new);
-
-        Ok(())
+        self.close_and_insert(self.list.len().saturating_sub(1))
     }
 
-    /// Finish the current command buffer and insert it at the beginning
-    /// of [`self.list`][l].
+    /// Finish the current command buffer, if any, and insert it at the
+    /// beginning of [`self.list`][l].
     ///
     /// On return, the underlying hal encoder is closed.
     ///
-    /// # Panics
-    ///
-    /// - If the encoder is not open.
-    ///
     /// [l]: InnerCommandEncoder::list
     pub(crate) fn close_and_push_front(&mut self) -> Result<(), DeviceError> {
-        assert!(self.is_open);
-        self.is_open = false;
+        self.close_and_insert(0)
+    }
 
-        let new =
-            unsafe { self.raw.end_encoding() }.map_err(|e| self.device.handle_hal_error(e))?;
-        self.list.insert(0, new);
+    fn close_and_insert(&mut self, index: usize) -> Result<(), DeviceError> {
+        if self.is_open {
+            self.is_open = false;
+            let cmd_buf =
+                unsafe { self.raw.end_encoding() }.map_err(|e| self.device.handle_hal_error(e))?;
+            self.list.insert(index, cmd_buf);
+        }
 
         Ok(())
     }
@@ -723,7 +716,7 @@ impl InnerCommandEncoder {
     /// On return, the underlying hal encoder is closed.
     ///
     /// [l]: InnerCommandEncoder::list
-    fn close_if_open(&mut self) -> Result<(), DeviceError> {
+    pub(crate) fn close_if_open(&mut self) -> Result<(), DeviceError> {
         if self.is_open {
             self.is_open = false;
             let cmd_buf =
@@ -784,6 +777,57 @@ impl InnerCommandEncoder {
         self.is_open = true;
 
         Ok(self.raw.as_mut())
+    }
+
+    /// Begin recording a command buffer for work that wgpu itself puts around
+    /// passes, if we haven't already.
+    ///
+    /// Call this only once there is something to record. Most passes need no
+    /// such work, and every command buffer costs the driver time.
+    pub(crate) fn open_internal(
+        &mut self,
+        label: &str,
+    ) -> Result<&mut dyn hal::DynCommandEncoder, DeviceError> {
+        if self.is_open {
+            Ok(self.raw.as_mut())
+        } else {
+            let label = hal_label(Some(label), self.device.instance_flags);
+            self.open_pass(label)
+        }
+    }
+}
+
+/// Labels the command buffer that goes just before a pass's own.
+pub(crate) const PRE_PASS_LABEL: &str = "(wgpu internal) Pre Pass";
+
+/// Transitions taken from a tracker, to be recorded ahead of what needs them.
+#[must_use]
+pub(crate) struct PendingBarriers<'a> {
+    pub(crate) buffers: Vec<hal::BufferBarrier<'a, dyn hal::DynBuffer>>,
+    pub(crate) textures: Vec<hal::TextureBarrier<'a, dyn hal::DynTexture>>,
+}
+
+impl PendingBarriers<'_> {
+    pub(crate) fn record(&self, raw: &mut dyn hal::DynCommandEncoder) {
+        unsafe {
+            raw.transition_buffers(&self.buffers);
+            raw.transition_textures(&self.textures);
+        }
+    }
+
+    /// Records into the command buffer of [`InnerCommandEncoder::open_internal`],
+    /// and begins it only if there is a transition.
+    pub(crate) fn record_internal(
+        &self,
+        encoder: &mut InnerCommandEncoder,
+        label: &str,
+    ) -> Result<(), DeviceError> {
+        // Metal has no transitions: its command encoders ignore them.
+        let ignored = encoder.device.backend() == wgt::Backend::Metal;
+        if !ignored && !(self.buffers.is_empty() && self.textures.is_empty()) {
+            self.record(encoder.open_internal(label)?);
+        }
+        Ok(())
     }
 }
 
@@ -932,20 +976,6 @@ impl CommandEncoder {
         }
     }
 
-    pub(crate) fn insert_barriers_from_tracker(
-        raw: &mut dyn hal::DynCommandEncoder,
-        base: &mut Tracker,
-        head: &Tracker,
-        snatch_guard: &SnatchGuard,
-    ) {
-        profiling::scope!("insert_barriers");
-
-        base.buffers.set_from_tracker(&head.buffers);
-        base.textures.set_from_tracker(&head.textures);
-
-        Self::drain_barriers(raw, base, snatch_guard);
-    }
-
     pub(crate) fn insert_barriers_from_scope(
         raw: &mut dyn hal::DynCommandEncoder,
         base: &mut Tracker,
@@ -957,55 +987,47 @@ impl CommandEncoder {
         base.buffers.set_from_usage_scope(&head.buffers);
         base.textures.set_from_usage_scope(&head.textures);
 
-        Self::drain_barriers(raw, base, snatch_guard);
+        Self::drain_barriers(base, snatch_guard).record(raw);
     }
 
-    pub(crate) fn drain_barriers(
-        raw: &mut dyn hal::DynCommandEncoder,
-        base: &mut Tracker,
-        snatch_guard: &SnatchGuard,
-    ) {
+    pub(crate) fn drain_barriers<'a>(
+        base: &'a mut Tracker,
+        snatch_guard: &'a SnatchGuard<'a>,
+    ) -> PendingBarriers<'a> {
         profiling::scope!("drain_barriers");
 
-        let buffer_barriers = base
+        let buffers = base
             .buffers
             .drain_transitions(snatch_guard)
             .collect::<Vec<_>>();
         let (transitions, textures) = base.textures.drain_transitions(snatch_guard);
-        let texture_barriers = transitions
+        let textures = transitions
             .into_iter()
             .enumerate()
             .map(|(i, p)| p.into_hal(textures[i].unwrap().raw()))
             .collect::<Vec<_>>();
 
-        unsafe {
-            raw.transition_buffers(&buffer_barriers);
-            raw.transition_textures(&texture_barriers);
-        }
+        PendingBarriers { buffers, textures }
     }
 
-    pub(crate) fn insert_barriers_from_device_tracker(
-        raw: &mut dyn hal::DynCommandEncoder,
-        base: &mut DeviceTracker,
-        head: &Tracker,
-        snatch_guard: &SnatchGuard,
-    ) {
-        profiling::scope!("insert_barriers_from_device_tracker");
+    pub(crate) fn drain_barriers_from_device_tracker<'a>(
+        base: &'a mut DeviceTracker,
+        head: &'a Tracker,
+        snatch_guard: &'a SnatchGuard<'a>,
+    ) -> PendingBarriers<'a> {
+        profiling::scope!("drain_barriers_from_device_tracker");
 
-        let buffer_barriers = base
+        let buffers = base
             .buffers
             .set_from_tracker_and_drain_transitions(&head.buffers, snatch_guard)
             .collect::<Vec<_>>();
 
-        let texture_barriers = base
+        let textures = base
             .textures
             .set_from_tracker_and_drain_transitions(&head.textures, snatch_guard)
             .collect::<Vec<_>>();
 
-        unsafe {
-            raw.transition_buffers(&buffer_barriers);
-            raw.transition_textures(&texture_barriers);
-        }
+        PendingBarriers { buffers, textures }
     }
 
     fn encode_commands(

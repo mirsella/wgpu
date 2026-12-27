@@ -963,7 +963,6 @@ pub(crate) struct DrawBatcher {
 }
 
 impl DrawBatcher {
-    #[cfg(target_os = "ios")]
     pub(crate) fn is_empty(&self) -> bool {
         self.batches.is_empty()
     }

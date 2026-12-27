@@ -7,15 +7,18 @@ use core::ops::Range;
 use hashbrown::hash_map::Entry;
 
 use crate::{
-    device::Device,
+    device::{queue::QueueSubmitError, Device, DeviceError},
     init_tracker::*,
-    resource::{DestroyedResourceError, ParentDevice, RawResourceAccess, Texture, Trackable},
+    resource::{ParentDevice, RawResourceAccess, Texture, Trackable},
     snatch::SnatchGuard,
     track::{DeviceTracker, TextureTracker},
     FastHashMap,
 };
 
-use super::{clear_texture, BakedCommands, ClearError};
+use super::{clear_texture, BakedCommands, ClearError, InnerCommandEncoder};
+
+/// Labels the command buffer that goes before all others of a [`BakedCommands`].
+pub(crate) const TRANSIT_LABEL: &str = "(wgpu internal) Transit";
 
 /// Surface that was discarded by `StoreOp::Discard` of a preceding renderpass.
 /// Any read access to this surface needs to be preceded by a texture initialization.
@@ -135,13 +138,16 @@ impl CommandBufferTextureMemoryActions {
 // register_init_action and initializes them on the spot.
 //
 // Takes care of barriers as well!
-pub(crate) fn fixup_discarded_surfaces<InitIter: Iterator<Item = TextureSurfaceDiscard>>(
-    inits: InitIter,
-    encoder: &mut dyn hal::DynCommandEncoder,
+//
+// They are recorded into the command buffer of `InnerCommandEncoder::open_internal`.
+pub(crate) fn fixup_discarded_surfaces(
+    inits: SurfacesInDiscardState,
+    encoder: &mut InnerCommandEncoder,
+    label: &str,
     texture_tracker: &mut TextureTracker,
     device: &Device,
     snatch_guard: &SnatchGuard<'_>,
-) {
+) -> Result<(), DeviceError> {
     for init in inits {
         clear_texture(
             &init.texture,
@@ -149,7 +155,7 @@ pub(crate) fn fixup_discarded_surfaces<InitIter: Iterator<Item = TextureSurfaceD
                 mip_range: init.mip_level..(init.mip_level + 1),
                 layer_range: init.layer..(init.layer + 1),
             },
-            encoder,
+            encoder.open_internal(label)?,
             texture_tracker,
             &device.alignments,
             device.zero_buffer.as_ref(),
@@ -158,6 +164,7 @@ pub(crate) fn fixup_discarded_surfaces<InitIter: Iterator<Item = TextureSurfaceD
         )
         .unwrap();
     }
+    Ok(())
 }
 
 impl BakedCommands {
@@ -167,7 +174,7 @@ impl BakedCommands {
         &mut self,
         device_tracker: &mut DeviceTracker,
         snatch_guard: &SnatchGuard<'_>,
-    ) -> Result<(), DestroyedResourceError> {
+    ) -> Result<(), QueueSubmitError> {
         profiling::scope!("initialize_buffer_memory");
 
         // Gather init ranges for each buffer so we can collapse them.
@@ -226,9 +233,10 @@ impl BakedCommands {
                 .set_single(&buffer, wgt::BufferUses::COPY_DST);
 
             let raw_buf = buffer.try_raw(snatch_guard)?;
+            let raw_encoder = self.encoder.open_internal(TRANSIT_LABEL)?;
 
             unsafe {
-                self.encoder.raw.transition_buffers(
+                raw_encoder.transition_buffers(
                     transition
                         .map(|pending| pending.into_hal(&buffer, snatch_guard))
                         .as_slice(),
@@ -252,7 +260,7 @@ impl BakedCommands {
                 );
 
                 unsafe {
-                    self.encoder.raw.clear_buffer(raw_buf, range.clone());
+                    raw_encoder.clear_buffer(raw_buf, range.clone());
                 }
             }
         }
@@ -268,7 +276,7 @@ impl BakedCommands {
         device_tracker: &mut DeviceTracker,
         device: &Device,
         snatch_guard: &SnatchGuard<'_>,
-    ) -> Result<(), DestroyedResourceError> {
+    ) -> Result<(), QueueSubmitError> {
         profiling::scope!("initialize_texture_memory");
 
         let mut ranges: Vec<TextureInitRange> = Vec::new();
@@ -305,7 +313,7 @@ impl BakedCommands {
                 let clear_result = clear_texture(
                     &texture_use.texture,
                     range,
-                    self.encoder.raw.as_mut(),
+                    self.encoder.open_internal(TRANSIT_LABEL)?,
                     &mut device_tracker.textures,
                     &device.alignments,
                     device.zero_buffer.as_ref(),
@@ -317,7 +325,7 @@ impl BakedCommands {
                 // and now, this is out of our control so we have to handle
                 // it gracefully.
                 if let Err(ClearError::DestroyedResource(e)) = clear_result {
-                    return Err(e);
+                    return Err(e.into());
                 }
 
                 // Other errors are unexpected.

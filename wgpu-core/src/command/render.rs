@@ -27,7 +27,7 @@ use crate::{
         CommandBufferTextureMemoryActions, CommandEncoder, CommandEncoderError, DebugGroupError,
         DrawCommandFamily, DrawError, DrawKind, EncoderStateError, EncodingState, ExecutionError,
         InnerCommandEncoder, MapPassErr, PassErrorScope, PassStateError, PassTimestampWrites,
-        QueryUseError, Rect, RenderCommandError, StateChange, TimestampWritesError,
+        QueryUseError, Rect, RenderCommandError, StateChange, TimestampWritesError, PRE_PASS_LABEL,
     },
     device::{
         AttachmentData, Device, DeviceError, MissingDownlevelFlags, MissingFeatures,
@@ -1921,7 +1921,7 @@ pub(super) fn encode_render_pass(
             .map_pass_err(pass_scope)?
     };
 
-    let (scope, pending_discard_init_fixups, mut pending_query_resets) = {
+    let (scope, pending_discard_init_fixups, mut pending_query_resets, keep_open) = {
         let mut pending_query_resets = QueryResetMap::new();
         let mut pending_discard_init_fixups = SurfacesInDiscardState::new();
 
@@ -2318,64 +2318,54 @@ pub(super) fn encode_render_pass(
         if !keep_open {
             parent_state.raw_encoder.close().map_pass_err(pass_scope)?;
         }
-        (trackers, pending_discard_init_fixups, pending_query_resets)
+        (
+            trackers,
+            pending_discard_init_fixups,
+            pending_query_resets,
+            keep_open,
+        )
     };
 
     let encoder = &mut parent_state.raw_encoder;
     let tracker = &mut parent_state.tracker;
 
-    #[cfg(target_os = "ios")]
-    let omit = device.backend() == wgt::Backend::Metal
-        && super::metal_prepass::can_omit(
-            pending_discard_init_fixups.is_empty(),
-            pending_query_resets.is_empty(),
-            indirect_draw_validation_batcher.is_empty(),
+    if batch_srgb {
+        assert!(
+            pending_discard_init_fixups.is_empty()
+                && pending_query_resets.is_empty()
+                && indirect_draw_validation_batcher.is_empty(),
+            "batched sRGB pass required native pre-pass work"
         );
-    #[cfg(target_os = "ios")]
-    assert!(
-        !batch_srgb || omit,
-        "batched sRGB pass required native pre-pass work"
-    );
-    #[cfg(target_os = "ios")]
-    if omit {
-        // Metal does not encode barriers; preserve and drain core's usage tracking.
-        tracker.buffers.set_from_usage_scope(&scope.buffers);
-        tracker.textures.set_from_usage_scope(&scope.textures);
-        drop(tracker.buffers.drain_transitions(parent_state.snatch_guard));
-        drop(
-            tracker
-                .textures
-                .drain_transitions(parent_state.snatch_guard),
-        );
-        return Ok(());
     }
 
-    {
+    fixup_discarded_surfaces(
+        pending_discard_init_fixups,
+        encoder,
+        PRE_PASS_LABEL,
+        &mut tracker.textures,
+        device,
+        parent_state.snatch_guard,
+    )
+    .map_pass_err(pass_scope)?;
+
+    if !pending_query_resets.is_empty() {
         let transit = encoder
-            .open_pass(hal_label(
-                Some("(wgpu internal) Pre Pass"),
-                device.instance_flags,
-            ))
+            .open_internal(PRE_PASS_LABEL)
             .map_pass_err(pass_scope)?;
-
-        fixup_discarded_surfaces(
-            pending_discard_init_fixups.into_iter(),
-            transit,
-            &mut tracker.textures,
-            device,
-            parent_state.snatch_guard,
-        );
-
         pending_query_resets.reset_queries(transit);
+    }
 
-        CommandEncoder::insert_barriers_from_scope(
-            transit,
-            tracker,
-            &scope,
-            parent_state.snatch_guard,
-        );
+    tracker.buffers.set_from_usage_scope(&scope.buffers);
+    tracker.textures.set_from_usage_scope(&scope.textures);
+    CommandEncoder::drain_barriers(tracker, parent_state.snatch_guard)
+        .record_internal(encoder, PRE_PASS_LABEL)
+        .map_pass_err(pass_scope)?;
 
-        if let Some(ref indirect_validation) = device.indirect_validation {
+    if let Some(ref indirect_validation) = device.indirect_validation {
+        if !indirect_draw_validation_batcher.is_empty() {
+            let transit = encoder
+                .open_internal(PRE_PASS_LABEL)
+                .map_pass_err(pass_scope)?;
             indirect_validation
                 .draw
                 .inject_validation_pass(
@@ -2388,6 +2378,11 @@ pub(super) fn encode_render_pass(
                 )
                 .map_pass_err(pass_scope)?;
         }
+    }
+
+    // A pass that waits for its pair is still being recorded.
+    if keep_open {
+        return Ok(());
     }
 
     encoder.close_and_swap().map_pass_err(pass_scope)?;

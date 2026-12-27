@@ -4,7 +4,7 @@ std::thread_local! {
     static BATCH_SRGB: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Batch adjacent sRGB passes and omit empty pre-passes for this Metal frame.
+/// Batch adjacent sRGB passes for this Metal frame.
 ///
 /// The scope does not propagate to other threads.
 pub fn with_metal_srgb_pass_batching<R>(render: impl FnOnce() -> R) -> R {
@@ -33,17 +33,6 @@ pub(super) fn is_srgb_pass_pair(draw: Option<&str>, composite: Option<&str>) -> 
     )
 }
 
-pub(super) fn can_omit(
-    discard_fixups_empty: bool,
-    query_resets_empty: bool,
-    indirect_validation_empty: bool,
-) -> bool {
-    metal_srgb_pass_batching()
-        && discard_fixups_empty
-        && query_resets_empty
-        && indirect_validation_empty
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -67,28 +56,16 @@ mod tests {
     }
 
     #[test]
-    fn real_prepass_work_is_not_omitted() {
-        assert!(!can_omit(true, true, true));
-        with_metal_srgb_pass_batching(|| {
-            assert!(can_omit(true, true, true));
-            assert!(!can_omit(false, true, true));
-            assert!(!can_omit(true, false, true));
-            assert!(!can_omit(true, true, false));
-        });
-        assert!(!can_omit(true, true, true));
-    }
-
-    #[test]
     fn metal_scope_stays_on_its_thread_and_unwinds() {
         let result = std::panic::catch_unwind(|| {
             with_metal_srgb_pass_batching(|| {
                 assert!(!std::thread::spawn(metal_srgb_pass_batching).join().unwrap());
-                with_metal_srgb_pass_batching(|| assert!(can_omit(true, true, true)));
-                assert!(can_omit(true, true, true));
+                with_metal_srgb_pass_batching(|| assert!(metal_srgb_pass_batching()));
+                assert!(metal_srgb_pass_batching());
                 panic!("end the render scope");
             });
         });
         assert!(result.is_err());
-        assert!(!can_omit(true, true, true));
+        assert!(!metal_srgb_pass_batching());
     }
 }
