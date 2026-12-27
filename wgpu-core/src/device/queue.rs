@@ -1,6 +1,5 @@
 use alloc::{boxed::Box, string::ToString, sync::Arc, vec, vec::Vec};
 use core::{
-    iter,
     mem::{self, ManuallyDrop},
     num::NonZeroU64,
     ptr::NonNull,
@@ -294,6 +293,38 @@ pub(crate) struct EncoderInFlight {
     pub(crate) pending_blas_s: FastHashMap<TrackerIndex, Arc<Blas>>,
 }
 
+/// The largest [`Queue::write_buffer`] that goes through [`SharedStaging`].
+///
+/// Larger ones keep a staging buffer of their own: there the cost is in the
+/// copy, which is made without holding the lock on [`PendingWrites`].
+const MAX_SHARED_WRITE: wgt::BufferAddress = 64 << 10;
+
+/// The largest staging buffer made ahead of the writes that fill it.
+const MAX_SHARED_STAGING: wgt::BufferAddress = 1 << 20;
+
+/// The staging buffer that small [`Queue::write_buffer`] calls fill together
+/// until the next submission.
+///
+/// A frame has a dozen or more of them, and making a buffer costs a driver far
+/// more than copying a few bytes.
+#[derive(Debug, Default)]
+struct SharedStaging {
+    open: Option<StagingBuffer>,
+    /// The bytes of `open` that are taken.
+    used: wgt::BufferAddress,
+    /// The bytes that were taken of buffers closed since the last submission.
+    closed: wgt::BufferAddress,
+    /// The size of the next buffer: what the last submission with small writes took.
+    expected: wgt::BufferAddress,
+}
+
+/// Where the bytes of a buffer write wait for their copy.
+enum StagedWrite<'a> {
+    Own(&'a FlushedStagingBuffer),
+    /// The offset in the open buffer of [`SharedStaging`].
+    Shared(wgt::BufferAddress),
+}
+
 /// A private command encoder for writes made directly on the device
 /// or queue.
 ///
@@ -326,6 +357,7 @@ pub(crate) struct PendingWrites {
     /// [`wgpu_hal::CommandEncoder`]: hal::CommandEncoder
     pub is_recording: bool,
 
+    shared_staging: SharedStaging,
     temp_resources: Vec<TempResource>,
     dst_buffers: FastHashMap<TrackerIndex, Arc<Buffer>>,
     dst_textures: FastHashMap<TrackerIndex, Arc<Texture>>,
@@ -341,6 +373,7 @@ impl PendingWrites {
         Self {
             command_encoder,
             is_recording: false,
+            shared_staging: SharedStaging::default(),
             temp_resources: Vec::new(),
             dst_buffers: FastHashMap::default(),
             dst_textures: FastHashMap::default(),
@@ -381,6 +414,57 @@ impl PendingWrites {
             .push(TempResource::StagingBuffer(buffer));
     }
 
+    /// Copy `data` into the shared staging buffer and return its offset there.
+    fn stage(
+        &mut self,
+        device: &Arc<Device>,
+        data: &[u8],
+    ) -> Result<wgt::BufferAddress, DeviceError> {
+        let size = (data.len() as wgt::BufferAddress).next_multiple_of(wgt::COPY_BUFFER_ALIGNMENT);
+        let has_room = |staging: &SharedStaging| {
+            staging
+                .open
+                .as_ref()
+                .is_some_and(|buffer| staging.used + size <= buffer.size.get())
+        };
+        if !has_room(&self.shared_staging) {
+            self.close_shared_staging();
+            let size = size.max(self.shared_staging.expected);
+            let buffer = StagingBuffer::new(device, wgt::BufferSize::new(size).unwrap())?;
+            // The submission makes everything written until then visible to the
+            // GPU, so one barrier ahead of the first copy is enough.
+            let barrier = hal::BufferBarrier {
+                buffer: buffer.raw(),
+                usage: hal::StateTransition {
+                    from: wgt::BufferUses::MAP_WRITE,
+                    to: wgt::BufferUses::COPY_SRC,
+                },
+            };
+            unsafe { self.activate().transition_buffers(&[barrier]) };
+            self.shared_staging.open = Some(buffer);
+        }
+
+        let SharedStaging { open, used, .. } = &mut self.shared_staging;
+        let offset = *used;
+        *used += size;
+        // SAFETY: The buffer has room for `size` bytes from `offset` on.
+        unsafe {
+            open.as_mut()
+                .unwrap()
+                .write_with_offset(data, 0, offset as isize, data.len())
+        };
+        Ok(offset)
+    }
+
+    /// Finish the shared staging buffer. The next small write opens another.
+    fn close_shared_staging(&mut self) {
+        let staging = &mut self.shared_staging;
+        if let Some(buffer) = staging.open.take() {
+            staging.closed += mem::take(&mut staging.used);
+            self.consume(buffer.flush());
+        }
+    }
+
     fn pre_submit(
         &mut self,
         command_allocator: &CommandAllocator,
@@ -388,6 +472,12 @@ impl PendingWrites {
         queue: &Queue,
     ) -> Result<Option<EncoderInFlight>, DeviceError> {
         if self.is_recording {
+            self.close_shared_staging();
+            let staged = mem::take(&mut self.shared_staging.closed);
+            if staged != 0 {
+                self.shared_staging.expected = staged.min(MAX_SHARED_STAGING);
+            }
+
             let pending_buffers = mem::take(&mut self.dst_buffers);
             let pending_textures = mem::take(&mut self.dst_textures);
             let pending_blas_s = mem::take(&mut self.copied_blas_s);
@@ -450,6 +540,7 @@ impl Drop for PendingWrites {
                 self.command_encoder.discard_encoding();
             }
         }
+        self.close_shared_staging();
     }
 }
 
@@ -539,6 +630,20 @@ impl Queue {
             return Ok(());
         };
 
+        if data_size.get() <= MAX_SHARED_WRITE {
+            let snatch_guard = self.device.snatchable_lock.read();
+            let mut pending_writes = self.pending_writes.lock();
+            let offset = pending_writes.stage(&self.device, data)?;
+            return self.copy_staged_write(
+                &snatch_guard,
+                &mut pending_writes,
+                StagedWrite::Shared(offset),
+                data_size,
+                buffer,
+                buffer_offset,
+            );
+        }
+
         // Platform validation requires that the staging buffer always be
         // freed, even if an error occurs. All paths from here must call
         // `device.pending_writes.consume`.
@@ -553,10 +658,11 @@ impl Queue {
         let snatch_guard = self.device.snatchable_lock.read();
         let mut pending_writes = self.pending_writes.lock();
 
-        let result = self.write_staging_buffer_impl(
+        let result = self.copy_staged_write(
             &snatch_guard,
             &mut pending_writes,
-            &staging_buffer,
+            StagedWrite::Own(&staging_buffer),
+            staging_buffer.size,
             buffer,
             buffer_offset,
         );
@@ -606,10 +712,11 @@ impl Queue {
         let snatch_guard = self.device.snatchable_lock.read();
         let mut pending_writes = self.pending_writes.lock();
 
-        let result = self.write_staging_buffer_impl(
+        let result = self.copy_staged_write(
             &snatch_guard,
             &mut pending_writes,
-            &staging_buffer,
+            StagedWrite::Own(&staging_buffer),
+            staging_buffer.size,
             buffer,
             buffer_offset,
         );
@@ -676,11 +783,12 @@ impl Queue {
         Ok(())
     }
 
-    fn write_staging_buffer_impl(
+    fn copy_staged_write(
         &self,
         snatch_guard: &SnatchGuard,
         pending_writes: &mut PendingWrites,
-        staging_buffer: &FlushedStagingBuffer,
+        staged: StagedWrite<'_>,
+        size: wgt::BufferSize,
         buffer: Arc<Buffer>,
         buffer_offset: u64,
     ) -> Result<(), QueueWriteError> {
@@ -697,26 +805,36 @@ impl Queue {
 
         self.same_device_as(buffer.as_ref())?;
 
-        self.validate_write_buffer_impl(&buffer, buffer_offset, staging_buffer.size)?;
+        self.validate_write_buffer_impl(&buffer, buffer_offset, size)?;
 
-        let region = hal::BufferCopy {
-            src_offset: 0,
-            dst_offset: buffer_offset,
-            size: staging_buffer.size,
+        pending_writes.activate();
+        let encoder = pending_writes.command_encoder.as_mut();
+        let (src_raw, src_offset, src_barrier) = match staged {
+            StagedWrite::Own(staging_buffer) => {
+                let barrier = hal::BufferBarrier {
+                    buffer: staging_buffer.raw(),
+                    usage: hal::StateTransition {
+                        from: wgt::BufferUses::MAP_WRITE,
+                        to: wgt::BufferUses::COPY_SRC,
+                    },
+                };
+                (staging_buffer.raw(), 0, Some(barrier))
+            }
+            StagedWrite::Shared(offset) => {
+                let staging_buffer = pending_writes.shared_staging.open.as_ref().unwrap();
+                (staging_buffer.raw(), offset, None)
+            }
         };
-        let barriers = iter::once(hal::BufferBarrier {
-            buffer: staging_buffer.raw(),
-            usage: hal::StateTransition {
-                from: wgt::BufferUses::MAP_WRITE,
-                to: wgt::BufferUses::COPY_SRC,
-            },
-        })
-        .chain(transition.map(|pending| pending.into_hal(&buffer, snatch_guard)))
-        .collect::<Vec<_>>();
-        let encoder = pending_writes.activate();
+        let region = hal::BufferCopy {
+            src_offset,
+            dst_offset: buffer_offset,
+            size,
+        };
+        let dst_barrier = transition.map(|pending| pending.into_hal(&buffer, snatch_guard));
+        let barriers: SmallVec<[_; 2]> = src_barrier.into_iter().chain(dst_barrier).collect();
         unsafe {
             encoder.transition_buffers(&barriers);
-            encoder.copy_buffer_to_buffer(staging_buffer.raw(), dst_raw, &[region]);
+            encoder.copy_buffer_to_buffer(src_raw, dst_raw, &[region]);
         }
 
         pending_writes.insert_buffer(&buffer);
@@ -727,7 +845,7 @@ impl Queue {
             buffer
                 .initialization_status
                 .write()
-                .drain(buffer_offset..(buffer_offset + staging_buffer.size.get()));
+                .drain(buffer_offset..(buffer_offset + size.get()));
         }
 
         Ok(())
@@ -1152,7 +1270,7 @@ impl Queue {
                 source,
                 dst_raw_webgl,
                 premultiplied_alpha,
-                iter::once(regions),
+                core::iter::once(regions),
             );
         }
 

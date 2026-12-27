@@ -1142,6 +1142,10 @@ impl StagingBuffer {
         Ok(staging_buffer)
     }
 
+    pub(crate) fn raw(&self) -> &dyn hal::DynBuffer {
+        self.raw.as_ref()
+    }
+
     /// SAFETY: You must not call any functions of `self`
     /// until you stopped using the returned pointer.
     pub(crate) unsafe fn ptr(&self) -> NonNull<u8> {
