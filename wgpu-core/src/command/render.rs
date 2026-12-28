@@ -1882,7 +1882,7 @@ pub(super) fn encode_render_pass(
     let append = core::mem::take(open_srgb_pair);
     #[cfg(target_os = "ios")]
     let batch_srgb = (opens_srgb_pair || append)
-        && !parent_state.texture_memory_actions.has_pending_discards()
+        && !parent_state.texture_memory_actions.has_readable_discards()
         && depth_stencil_attachment.is_none()
         && color_attachments
             .iter()

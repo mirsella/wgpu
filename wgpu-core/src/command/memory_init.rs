@@ -43,9 +43,14 @@ pub(crate) struct CommandBufferTextureMemoryActions {
 }
 
 impl CommandBufferTextureMemoryActions {
+    /// Whether a later pass may read a discarded surface, which then has to be cleared before it.
+    /// No pass that stores its attachments can read a transient one, so those don't count.
     #[cfg(target_os = "ios")]
-    pub(super) fn has_pending_discards(&self) -> bool {
-        !self.discards.is_empty()
+    pub(super) fn has_readable_discards(&self) -> bool {
+        self.discards.iter().any(|discard| {
+            let usage = discard.texture.desc.usage;
+            !usage.contains(wgt::TextureUsages::TRANSIENT)
+        })
     }
 
     pub(crate) fn drain_init_actions(&mut self) -> Drain<'_, TextureInitTrackerAction> {
